@@ -1,34 +1,14 @@
+import re
 from urllib.parse import urlparse
 
 
 def extract_repo_info(github_url):
-    github_url = github_url.strip().rstrip("/")
-
-    parsed_url = urlparse(github_url)
-
-    # Check that URL uses HTTPS
-    if parsed_url.scheme != "https":
-        raise ValueError("GitHub URL must use HTTPS")
-
-    # Check that URL belongs to GitHub
-    if parsed_url.netloc.lower() != "github.com":
-        raise ValueError("URL must be a GitHub repository URL")
-
-    # Get repository path
-    parts = parsed_url.path.strip("/").split("/")
-
-    # GitHub repository URL should contain owner and repo
-    if len(parts) != 2:
-        raise ValueError("Invalid GitHub repository URL")
-
-    owner = parts[0]
-    repo = parts[1]
-
-    # Remove .git if user enters a Git clone URL
-    if repo.endswith(".git"):
-        repo = repo[:-4]
-
-    if not owner or not repo:
-        raise ValueError("Invalid GitHub repository URL")
-
+    parsed = urlparse(github_url.strip())
+    match = re.fullmatch(r"/([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)/?", parsed.path)
+    if parsed.scheme != "https" or parsed.netloc.lower() != "github.com" or not match:
+        raise ValueError("Enter a repository URL such as https://github.com/owner/repo.")
+    owner, repo = match.groups()
+    repo = repo.removesuffix(".git")
+    if repo in {"", ".", ".."}:
+        raise ValueError("Enter a valid GitHub repository name.")
     return owner, repo

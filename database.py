@@ -1,3 +1,11 @@
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+from sqlalchemy import JSON
+from sqlalchemy.dialects.sqlite import insert
+
 from sqlalchemy import (
     create_engine,
     Column,
@@ -13,14 +21,16 @@ from sqlalchemy.orm import (
     relationship
 )
 
-from datetime import datetime
+from datetime import datetime, timezone
 
 
 # ==================================================
 # DATABASE CONFIGURATION
 # ==================================================
 
-DATABASE_URL = "sqlite:///./repomind.db"
+load_dotenv(Path(__file__).resolve().parent / ".env")
+
+DATABASE_URL = os.getenv("REPOMIND_DATABASE_URL", "sqlite:///./repomind.db")
 
 
 # Create database engine
@@ -101,7 +111,7 @@ class Analysis(Base):
 
     analyzed_at = Column(
         DateTime,
-        default=datetime.utcnow
+        default=lambda: datetime.now(timezone.utc).replace(tzinfo=None)
     )
 
     # Connect analysis to repository
@@ -109,6 +119,13 @@ class Analysis(Base):
         "Repository",
         back_populates="analyses"
     )
+
+
+class Snapshot(Base):
+    __tablename__ = "analysis_snapshots"
+
+    analysis_id = Column(Integer, ForeignKey("analyses.id"), primary_key=True)
+    payload = Column(JSON, nullable=False)
 
 
 # ==================================================
@@ -133,3 +150,23 @@ SessionLocal = sessionmaker(
     # Keep object values available after commit.
     expire_on_commit=False
 )
+
+
+def save_analysis(payload):
+    repo = payload["repository"]
+    url = f'https://github.com/{repo["full_name"].lower()}'
+    with SessionLocal.begin() as db:
+        db.execute(insert(Repository).values(
+            url=url, owner=repo["owner"], name=repo["name"],
+        ).on_conflict_do_nothing(index_elements=["url"]))
+        repository = db.query(Repository).filter_by(url=url).one()
+        analysis = Analysis(
+            repository_id=repository.id, stars=repo["stars"], forks=repo["forks"],
+            open_issues=payload["issues"]["actual_open_issues"],
+        )
+        db.add(analysis)
+        db.flush()
+        payload["analysis_id"] = analysis.id
+        payload["analyzed_at"] = analysis.analyzed_at.isoformat() + "Z"
+        db.add(Snapshot(analysis_id=analysis.id, payload=payload))
+    return payload
