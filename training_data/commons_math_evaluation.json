@@ -1,0 +1,68 @@
+{
+  "selected_model": "Logistic regression",
+  "validation": {
+    "Logistic regression": {
+      "precision": 0.017467248908296942,
+      "recall": 0.5714285714285714,
+      "f1": 0.03389830508474576,
+      "roc_auc": 0.6918017742428877,
+      "confusion_matrix": [
+        [
+          709,
+          225
+        ],
+        [
+          3,
+          4
+        ]
+      ],
+      "rows": 941,
+      "positives": 7,
+      "first_snapshot": "2011-03-23T13:02:51+00:00",
+      "last_snapshot": "2012-04-20T20:15:11+00:00"
+    },
+    "Random forest": {
+      "precision": 0.0,
+      "recall": 0.0,
+      "f1": 0.0,
+      "roc_auc": 0.6154787396757418,
+      "confusion_matrix": [
+        [
+          922,
+          12
+        ],
+        [
+          7,
+          0
+        ]
+      ],
+      "rows": 941,
+      "positives": 7,
+      "first_snapshot": "2011-03-23T13:02:51+00:00",
+      "last_snapshot": "2012-04-20T20:15:11+00:00"
+    }
+  },
+  "test": {
+    "precision": 0.020338983050847456,
+    "recall": 0.46153846153846156,
+    "f1": 0.03896103896103896,
+    "roc_auc": 0.7380068207654414,
+    "confusion_matrix": [
+      [
+        726,
+        289
+      ],
+      [
+        7,
+        6
+      ]
+    ],
+    "rows": 1028,
+    "positives": 13,
+    "first_snapshot": "2012-05-21T19:55:30+00:00",
+    "last_snapshot": "2013-07-30T15:04:22+00:00"
+  },
+  "training_rows": 2944,
+  "training_positives": 26,
+  "purged_rows": 139
+}

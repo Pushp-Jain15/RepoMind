@@ -1,6 +1,13 @@
 import os
 import base64
+import io
+import tokenize
 from pathlib import Path
+from contextvars import ContextVar
+from datetime import datetime, timezone
+from urllib.parse import quote
+
+from intelligence import HISTORY_LIMIT, complexity_details, summarize_changes
 
 import requests
 from dotenv import load_dotenv
@@ -30,50 +37,42 @@ if GITHUB_TOKEN:
     HEADERS["Authorization"] = f"Bearer {GITHUB_TOKEN}"
 
 
-print("GitHub token loaded:", bool(GITHUB_TOKEN))
+github_warnings = ContextVar("github_warnings", default=None)
 
 
-# ---------------------------------------------------------
-# Generic GitHub GET request
-# ---------------------------------------------------------
+class GitHubError(Exception):
+    def __init__(self, status, message):
+        self.status = status
+        super().__init__(message)
+
+
+def warn(message):
+    warnings = github_warnings.get()
+    if warnings is not None and message not in warnings:
+        warnings.append(message)
+
 
 def github_get(url, params=None):
     try:
+        response = requests.get(url, headers=HEADERS, params=params, timeout=(5, 15))
+    except requests.RequestException:
+        raise GitHubError(502, "GitHub could not be reached. Please retry.") from None
 
-        response = requests.get(
-            url,
-            headers=HEADERS,
-            params=params,
-            timeout=30
-        )
-
-        if response.status_code == 200:
+    if response.ok:
+        try:
             return response.json()
-
-        if response.status_code == 403:
-            print("GitHub API returned 403.")
-            print("Response:", response.text[:300])
-            return None
-
-        if response.status_code == 404:
-            print("GitHub resource not found:", url)
-            return None
-
-        print(
-            f"GitHub API error: "
-            f"{response.status_code} for {url}"
-        )
-
+        except ValueError:
+            raise GitHubError(502, "GitHub returned an unexpected response.") from None
+    if response.status_code in (403, 429) and (
+        response.headers.get("X-RateLimit-Remaining") == "0"
+        or response.status_code == 429 or "Retry-After" in response.headers
+    ):
+        raise GitHubError(429, "GitHub rate limit reached. Try again after the limit resets or configure GITHUB_TOKEN.")
+    if response.status_code in (404, 409):
         return None
-
-    except requests.RequestException as error:
-
-        print(
-            "GitHub request failed:",
-            error
-        )
-
-        return None
+    if response.status_code in (401, 403):
+        raise GitHubError(502, "GitHub denied access. Check the server's GitHub token and repository permissions.")
+    raise GitHubError(502, f"GitHub returned HTTP {response.status_code}.")
 
 
 # ---------------------------------------------------------
@@ -116,7 +115,7 @@ def get_contributors(owner, repo):
 # Repository commits
 # ---------------------------------------------------------
 
-def get_commits(owner, repo):
+def get_commits(owner, repo, ref=None):
 
     all_commits = []
 
@@ -133,7 +132,8 @@ def get_commits(owner, repo):
             url,
             params={
                 "page": page,
-                "per_page": 100
+                "per_page": 100,
+                **({"sha": ref} if ref else {}),
             }
         )
 
@@ -147,6 +147,8 @@ def get_commits(owner, repo):
             commits
         )
 
+        if len(commits) < 100:
+            break
         page += 1
 
     return all_commits
@@ -174,7 +176,7 @@ def get_issues(owner, repo):
     )
 
     if items is None:
-
+        warn("GitHub did not return open issues and pull requests.")
         return {
             "issues": [],
             "pull_requests": []
@@ -224,153 +226,39 @@ def get_commit_details(
 # File change analysis
 # ---------------------------------------------------------
 
-def analyze_file_changes(
-    owner,
-    repo,
-    commits
-):
-
-    """
-    Analyze file-level changes from
-    recent Git commits.
-
-    Tracks:
-
-    - number of changes
-    - additions
-    - deletions
-    - churn
-    - contributors
-    """
-
-    file_stats = {}
-
-    for commit in commits[:30]:
-
-        sha = commit.get("sha")
-
+def analyze_file_changes(owner, repo, commits, as_of=None, paths=None, *, include_count=False):
+    events = []
+    sha = commits[0]["sha"] if commits else None
+    for _ in range(HISTORY_LIMIT):
         if not sha:
+            break
+        details = get_commit_details(owner, repo, sha)
+        if details is None:
+            warn("Some commit details were unavailable.")
+            break
+        parents = details.get("parents", [])
+        sha = parents[0]["sha"] if parents else None
+        info = details.get("commit", {})
+        author = (info.get("author") or {})
+        date = (info.get("committer") or {}).get("date") or author.get("date")
+        if not date:
+            warn("Some commits were missing timestamps.")
             continue
-
-        details = get_commit_details(
-            owner,
-            repo,
-            sha
-        )
-
-        if not details:
-            continue
-
-        files = details.get(
-            "files",
-            []
-        )
-
-        author_login = None
-
-        author_data = details.get(
-            "author"
-        )
-
-        if author_data:
-
-            author_login = (
-                author_data.get(
-                    "login"
-                )
-            )
-
-        if not author_login:
-
-            commit_author = (
-                details
-                .get("commit", {})
-                .get("author", {})
-                .get("name")
-            )
-
-            author_login = commit_author
-
-        for file in files:
-
-            filename = file.get(
-                "filename"
-            )
-
-            if not filename:
-                continue
-
-            if filename not in file_stats:
-
-                file_stats[filename] = {
-                    "changes": 0,
-                    "additions": 0,
-                    "deletions": 0,
-                    "churn": 0,
-                    "contributors": set()
-                }
-
-            additions = file.get(
-                "additions",
-                0
-            )
-
-            deletions = file.get(
-                "deletions",
-                0
-            )
-
-            file_stats[filename][
-                "changes"
-            ] += 1
-
-            file_stats[filename][
-                "additions"
-            ] += additions
-
-            file_stats[filename][
-                "deletions"
-            ] += deletions
-
-            file_stats[filename][
-                "churn"
-            ] = (
-                file_stats[filename][
-                    "additions"
-                ]
-                +
-                file_stats[filename][
-                    "deletions"
-                ]
-            )
-
-            if author_login:
-
-                file_stats[filename][
-                    "contributors"
-                ].add(
-                    author_login
-                )
-
-    # Convert contributor sets
-    # to JSON-friendly lists
-
-    for filename, stats in file_stats.items():
-
-        contributors = stats.get(
-            "contributors",
-            set()
-        )
-
-        stats["contributors"] = sorted(
-            contributors
-        )
-
-        stats["contributor_count"] = len(
-            contributors
-        )
-
-    return file_stats
+        files = details.get("files", [])
+        if len(files) >= 300:
+            warn("Very large commits may have incomplete file statistics.")
+        events.append({
+            "date": datetime.fromisoformat(date.replace("Z", "+00:00")),
+            "author": (details.get("author") or {}).get("login") or author.get("name"),
+            "message": info.get("message", ""),
+            "files": {
+                file["filename"]: (file.get("additions", 0), file.get("deletions", 0))
+                for file in files if file.get("filename")
+            },
+        })
+    current = as_of or datetime.now(timezone.utc)
+    stats = summarize_changes(events, current, paths)
+    return (stats, len(events)) if include_count else stats
 
 
 # ---------------------------------------------------------
@@ -390,7 +278,7 @@ def get_repository_tree(
 
     url = (
         f"https://api.github.com/repos/"
-        f"{owner}/{repo}/git/trees/{branch}"
+        f"{owner}/{repo}/git/trees/{quote(branch, safe='')}"
     )
 
     tree_data = github_get(
@@ -401,7 +289,10 @@ def get_repository_tree(
     )
 
     if not tree_data:
+        warn("GitHub did not provide a source tree.")
         return []
+    if tree_data.get("truncated"):
+        warn("GitHub truncated the repository tree.")
 
     tree = tree_data.get(
         "tree",
@@ -647,7 +538,7 @@ def get_file_content(
 
     url = (
         f"https://api.github.com/repos/"
-        f"{owner}/{repo}/contents/{file_path}"
+        f"{owner}/{repo}/contents/{quote(file_path, safe='/')}"
     )
 
     data = github_get(
@@ -657,8 +548,7 @@ def get_file_content(
         }
     )
 
-    if not data:
-
+    if not isinstance(data, dict):
         return None
 
     if data.get("type") != "file":
@@ -669,7 +559,7 @@ def get_file_content(
         "content"
     )
 
-    if not encoded_content:
+    if encoded_content is None or data.get("encoding") != "base64":
 
         return None
 
@@ -679,9 +569,12 @@ def get_file_content(
             encoded_content
         )
 
+        if len(decoded_content) >= 1_000_000 or b"\0" in decoded_content:
+            return None
+
         return decoded_content.decode(
             "utf-8",
-            errors="ignore"
+            errors="strict"
         )
 
     except Exception as error:
@@ -699,134 +592,63 @@ def get_file_content(
 # Calculate code metrics for one file
 # ---------------------------------------------------------
 
-def calculate_code_metrics(
-    content
-):
+def count_python_comments(content):
+    comment_lines, code_lines = set(), set()
+    ignored = {tokenize.NL, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT, tokenize.ENDMARKER}
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(content).readline):
+            if token.type == tokenize.COMMENT:
+                comment_lines.add(token.start[0])
+            elif token.type not in ignored:
+                code_lines.update(range(token.start[0], token.end[0] + 1))
+    except (tokenize.TokenError, SyntaxError):
+        return None
+    return len(comment_lines - code_lines)
 
-    """
-    Calculate basic source-code metrics.
 
-    Metrics:
-
-    - total lines
-    - blank lines
-    - comment lines
-    - code lines
-    - code density
-    """
-
-    if content is None:
-
-        return {
-            "total_lines": 0,
-            "blank_lines": 0,
-            "comment_lines": 0,
-            "code_lines": 0,
-            "code_density": 0
-        }
-
-    lines = content.splitlines()
-
-    total_lines = len(
-        lines
-    )
-
-    blank_lines = 0
-
-    comment_lines = 0
-
-    code_lines = 0
-
-    in_multiline_comment = False
-
-    for line in lines:
-
-        stripped = line.strip()
-
-        # Blank line
-        if not stripped:
-
-            blank_lines += 1
-
-            continue
-
-        # Basic multiline comment handling
-        if (
-            stripped.startswith(
-                '"""'
-            )
-            or
-            stripped.startswith(
-                "'''"
-            )
-        ):
-
-            comment_lines += 1
-
-            if (
-                stripped.count(
-                    '"""'
-                ) == 1
-                or
-                stripped.count(
-                    "'''"
-                ) == 1
-            ):
-
-                in_multiline_comment = (
-                    not in_multiline_comment
-                )
-
-            continue
-
-        if in_multiline_comment:
-
-            comment_lines += 1
-
-            continue
-
-        # Single-line comments
-        if (
-            stripped.startswith("#")
-            or
-            stripped.startswith("//")
-            or
-            stripped.startswith("/*")
-            or
-            stripped.startswith("*")
-        ):
-
-            comment_lines += 1
-
-            continue
-
-        code_lines += 1
-
-    if total_lines > 0:
-
-        code_density = round(
-            (
-                code_lines
-                / total_lines
-            ) * 100,
-            2
-        )
-
+def count_text_comments(lines, extension):
+    """Count standalone comments using common markers for supported source types."""
+    if extension in {".html", ".vue"}:
+        block_start, block_end = "<!--", "-->"
+    elif extension not in {".py", ".rb", ".r"}:
+        block_start, block_end = "/*", "*/"
     else:
+        block_start, block_end = "", ""
+    markers = {
+        ".py": ("#",), ".php": ("//", "#"), ".rb": ("#",),
+        ".r": ("#",), ".sql": ("--",), ".html": (),
+        ".css": (), ".scss": ("//",), ".sass": ("//",), ".vue": ("//",),
+    }.get(extension, ("//",))
+    count = 0
+    in_block = False
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if in_block or (block_start and stripped.startswith(block_start)):
+            start_from = 0 if in_block else len(block_start)
+            closing_at = stripped.find(block_end, start_from)
+            in_block = closing_at < 0
+            if in_block or not stripped[closing_at + len(block_end):].strip():
+                count += 1
+        elif stripped.startswith(markers):
+            count += 1
+    return count
 
-        code_density = 0
 
+def calculate_code_metrics(content, extension=".py"):
+    lines = (content or "").splitlines()
+    blank = sum(not line.strip() for line in lines)
+    comments = count_python_comments(content or "") if extension == ".py" else None
+    if comments is None:
+        comments = count_text_comments(lines, extension)
+    code = len(lines) - blank - comments
     return {
-
-        "total_lines": total_lines,
-
-        "blank_lines": blank_lines,
-
-        "comment_lines": comment_lines,
-
-        "code_lines": code_lines,
-
-        "code_density": code_density
+        "total_lines": len(lines),
+        "blank_lines": blank,
+        "comment_lines": comments,
+        "code_lines": code,
+        "code_density": round(100 * code / len(lines), 2) if lines else 0,
     }
 
 
@@ -866,9 +688,7 @@ def analyze_code_metrics(
 
             continue
 
-        metrics = calculate_code_metrics(
-            content
-        )
+        metrics = calculate_code_metrics(content, Path(file_path).suffix.lower())
 
         metrics["file_size_bytes"] = (
             len(
@@ -890,6 +710,8 @@ def analyze_code_metrics(
             .suffix
             .lower()
         )
+
+        metrics["complexity"], metrics["complex_blocks"] = complexity_details(content, file_path)
 
         file_metrics[file_path] = (
             metrics
